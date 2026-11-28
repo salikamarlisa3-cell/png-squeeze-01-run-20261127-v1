@@ -19,12 +19,14 @@ How it squeezes:
   is grey, RGB (2) when the image is opaque or has a single keyable
   transparent colour, RGBA (6) otherwise.
 - **Per-row adaptive filtering.** Every row is filtered all five ways in one
-  pass; whole-image candidates are assembled by two per-row costs (minimum
-  sum of signed bytes, fewest distinct adjacent byte pairs) plus a fixed
-  Paeth control stream.
+  pass; whole-image candidates are assembled by three per-row costs (minimum
+  sum of signed bytes, fewest distinct adjacent byte pairs, lowest
+  histogram-entropy estimate) plus a fixed Paeth control stream.
 - **Measured selection.** Candidates are screened with zlib level 6, the
-  best are re-deflated at level 9 under two strategies, and the smallest
-  complete file wins — PLTE/tRNS overhead included in the comparison.
+  best three are re-deflated at level 9 — always including the Paeth stream
+  among the finalists, since it can rank below the heuristics at level 6 yet
+  win at level 9 on alpha screenshots — and the smallest complete file wins,
+  PLTE/tRNS overhead included in the comparison.
 - **Wall-clock guard.** A soft limit degrades the search on long sets so all
   8 instances still finish inside the 60 second budget.
 

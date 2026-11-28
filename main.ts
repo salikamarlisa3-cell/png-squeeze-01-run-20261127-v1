@@ -12,11 +12,15 @@
 //      always writes 4 bytes/pixel, so this alone is a large win on flat,
 //      grey and opaque-rich screenshots.
 //   3. For each form, filter every row five ways in a single pass and keep
-//      three whole-image candidates chosen per row by two different costs
-//      (minimum sum of signed filtered bytes, and fewest distinct adjacent
-//      byte pairs) plus the fixed-Paeth candidate as a control.
+//      whole-image candidates chosen per row by three different costs
+//      (minimum sum of signed filtered bytes, fewest distinct adjacent
+//      byte pairs, and lowest histogram-entropy estimate) plus the
+//      fixed-Paeth candidate as a control.
 //   4. Screen the candidates with zlib level 6, then re-deflate the best
-//      ones at level 9 (default and filtered strategies) and keep the
+//      three at level 9 — always including the Paeth stream among them,
+//      because on the practice set's alpha screenshots Paeth ranked below
+//      the heuristics at level 6 yet beat them at level 9, and the entry
+//      must never lose to the fixed-Paeth house baseline — and keep the
 //      smallest complete file, counting PLTE/tRNS chunk overhead.
 //   5. A soft wall-clock guard degrades the search (fewer screenings) if a
 //      set is running long, so all 8 instances still get answered inside
@@ -374,21 +378,35 @@ function filterRowInto(
 interface Candidates {
   minsum: Uint8Array;
   pairs: Uint8Array;
+  entropy: Uint8Array;
   paethFixed: Uint8Array;
 }
 
+// c * log2(c) for every count a row histogram can hold (a row is at most
+// 1280 * 4 bytes), used by the entropy cost below.
+const CLOG = (() => {
+  const table = new Float64Array(1280 * 4 + 1);
+  for (let c = 2; c < table.length; c++) table[c] = c * Math.log2(c);
+  return table;
+})();
+
 // One pass over the image: every row is filtered all five ways once, and
-// three candidate streams are assembled from the per-row winners of two
-// cost functions plus the fixed-Paeth control stream.
+// four candidate streams are assembled from the per-row winners of three
+// cost functions plus the fixed-Paeth control stream. The entropy cost of
+// a filtered row is estimated from its byte histogram: for a fixed row
+// length, a larger sum of c*log2(c) over the histogram means a lower
+// entropy, so the winner is the trial maximising that sum.
 function buildCandidates(samples: Uint8Array, width: number, height: number, bpp: number): Candidates {
   const stride = width * bpp;
   const rowBytes = stride + 1;
   const minsum = new Uint8Array(rowBytes * height);
   const pairs = new Uint8Array(rowBytes * height);
+  const entropy = new Uint8Array(rowBytes * height);
   const paethFixed = new Uint8Array(rowBytes * height);
   const trials: Uint8Array[] = [];
   for (let t = 0; t < 5; t++) trials.push(new Uint8Array(stride));
   const seen = new Int32Array(65536);
+  const hist = new Uint16Array(256);
   let stamp = 0;
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
@@ -397,17 +415,27 @@ function buildCandidates(samples: Uint8Array, width: number, height: number, bpp
     let bestSum = Infinity;
     let bestPairType = 0;
     let bestPairs = Infinity;
+    let bestEntType = 0;
+    let bestEnt = -Infinity;
     for (let t = 0; t < 5; t++) {
       const row = trials[t];
       filterRowInto(t, cur, prev, bpp, row);
+      hist.fill(0);
       let sum = 0;
       for (let x = 0; x < stride; x++) {
         const v = row[x];
         sum += v < 128 ? v : 256 - v;
+        hist[v]++;
       }
       if (sum < bestSum) {
         bestSum = sum;
         bestSumType = t;
+      }
+      let ent = 0;
+      for (let v = 0; v < 256; v++) ent += CLOG[hist[v]];
+      if (ent > bestEnt) {
+        bestEnt = ent;
+        bestEntType = t;
       }
       stamp++;
       let distinct = 0;
@@ -428,16 +456,25 @@ function buildCandidates(samples: Uint8Array, width: number, height: number, bpp
     minsum.set(trials[bestSumType], at + 1);
     pairs[at] = bestPairType;
     pairs.set(trials[bestPairType], at + 1);
+    entropy[at] = bestEntType;
+    entropy.set(trials[bestEntType], at + 1);
     paethFixed[at] = 4;
     paethFixed.set(trials[4], at + 1);
   }
-  return { minsum, pairs, paethFixed };
+  return { minsum, pairs, entropy, paethFixed };
 }
 
 // ------------------------------------------------------------------ squeeze
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY } as const;
-const FINAL_OPTS = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY } as const;
-const FINAL_FILTERED = { level: 9, memLevel: 9, strategy: constants.Z_FILTERED } as const;
+// Both memLevels are tried in the finals, because which one wins is
+// image-dependent, measured on the practice set: memLevel 8 beat 9 on
+// the alpha screenshots (107,240 vs 108,969 bytes on i003's Paeth stream)
+// while memLevel 9 beat 8 on the rich i006 and grey i008 winners. The
+// larger hash table simply finds different matches on different data.
+const FINAL_OPTS = { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY } as const;
+const FINAL_OPTS9 = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY } as const;
+const FINAL_FILTERED = { level: 9, memLevel: 8, strategy: constants.Z_FILTERED } as const;
+const FINAL_FILTERED9 = { level: 9, memLevel: 9, strategy: constants.Z_FILTERED } as const;
 
 const startedAt = Date.now();
 const SOFT_LIMIT_MS = 42000; // leave head-room inside the 60 s set budget
@@ -452,24 +489,49 @@ function squeeze(image: Decoded): Uint8Array {
     form: Form;
     raw: Uint8Array;
     size: number; // screened size including chunk overhead
+    isPaeth: boolean;
   }
   const screened: Scored[] = [];
   for (const form of forms) {
     const cand = buildCandidates(form.samples, width, height, form.bpp);
-    const streams = rushed ? [cand.minsum] : [cand.minsum, cand.pairs, cand.paethFixed];
+    const streams: { raw: Uint8Array; isPaeth: boolean }[] = rushed
+      ? [{ raw: cand.minsum, isPaeth: false }]
+      : [
+          { raw: cand.minsum, isPaeth: false },
+          { raw: cand.pairs, isPaeth: false },
+          { raw: cand.entropy, isPaeth: false },
+          { raw: cand.paethFixed, isPaeth: true },
+        ];
     // Identical streams (the heuristics often agree) are screened once.
-    const unique = [...new Set(streams)];
-    for (const raw of unique) {
-      const z = deflateSync(raw, SCREEN_OPTS);
-      screened.push({ form, raw, size: z.length + form.overhead });
+    const unique = [...new Map(streams.map((s) => [s.raw, s])).values()];
+    for (const s of unique) {
+      const z = deflateSync(s.raw, SCREEN_OPTS);
+      screened.push({ form, raw: s.raw, size: z.length + form.overhead, isPaeth: s.isPaeth });
     }
   }
   screened.sort((a, b) => a.size - b.size);
 
   let bestFile: Uint8Array | null = null;
-  const finals = rushed ? screened.slice(0, 1) : screened.slice(0, 2);
-  for (const entry of finals) {
-    for (const opts of rushed ? [FINAL_OPTS] : [FINAL_OPTS, FINAL_FILTERED]) {
+  // The best three screened streams go to the level-9 final — plus the
+  // Paeth stream whenever screening left it out, so the fixed-Paeth
+  // baseline's own stream is always among the finalists at level 9.
+  const finals = rushed ? screened.slice(0, 1) : screened.slice(0, 3);
+  if (!rushed && !finals.some((e) => e.isPaeth)) {
+    const paethEntry = screened.find((e) => e.isPaeth);
+    if (paethEntry !== undefined) finals.push(paethEntry);
+  }
+  for (let fi = 0; fi < finals.length; fi++) {
+    const entry = finals[fi];
+    // The two screened leaders are deflated four ways (both memLevels x
+    // both strategies — each combination won on some practice image);
+    // the remaining finalists, including the guaranteed Paeth stream,
+    // get both memLevels under the default strategy.
+    const optsList = rushed
+      ? [FINAL_OPTS]
+      : fi < 2
+        ? [FINAL_OPTS, FINAL_OPTS9, FINAL_FILTERED, FINAL_FILTERED9]
+        : [FINAL_OPTS, FINAL_OPTS9];
+    for (const opts of optsList) {
       const z = deflateSync(entry.raw, opts);
       const parts: Uint8Array[] = [chunk("IHDR", ihdr(width, height, entry.form.colourType))];
       if (entry.form.plte !== null) parts.push(chunk("PLTE", entry.form.plte));
